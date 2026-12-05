@@ -46,6 +46,26 @@ _REASONING = re.compile(r"\b(?:detectors?|the note|note says|the question is|que
                         r"i should (?:look|use|call|check|get|describe|answer))\b", re.IGNORECASE)
 
 
+# A plain head command: "look left", "turn your head down", "look a little more up", "head right". Asked like that,
+# the first step of the reply has to be the `look` ability. Left to itself, after a few replies about the picture
+# that comes with every question, the model (Claude Haiku 5.5, 2026-12) took to saying "Looking left now" and
+# describing the old picture without moving at all. Not "look up <something>" (looking a thing up), "look around"
+# or "look at the door" (no direction to send): those are left to the model.
+_DIRECTION = r"(?:left|right|up|down|straight(?:\s+ahead)?|forward|center|centre|level)"
+_HEAD_MOVE = re.compile(
+    r"\b(?:look|turn|move|point|tilt|swing|nod)\b(?:\s+(?:your|ur|the|his))?(?:\s+head)?"
+    r"(?:\s+(?:a\s+(?:little|bit|little\s+bit)|slightly|some))?(?:\s+(?:more|further|back))?(?:\s+to(?:\s+(?:the|your))?)?"
+    r"\s+" + _DIRECTION + r"\b(?=\s*(?:$|[.,!?;:]|(?:please|rocky|again|and|then|now|there|at|so|too|towards?|slightly|"
+    r"a\s+(?:bit|little)|more|further)\b))"
+    r"|\bhead\s+" + _DIRECTION + r"\b",
+    re.IGNORECASE)
+
+
+def head_command(question: str) -> bool:
+    """Is this a plain "move your head" command (see _HEAD_MOVE)?"""
+    return bool(_HEAD_MOVE.search(question))
+
+
 def _thinking_aloud(sentence: str) -> bool:
     if _REASONING.search(sentence):
         print(f"  (not said, thinking out loud: {sentence[:120]})")
@@ -238,6 +258,7 @@ class RobotBrain:
         self.wordless = wordless or set
         self.emotion = "neutral"        # emotion of the reply in progress
         self._inflight: tuple[int, dict] | None = None  # (index, user message) being answered
+        self._must_look = False         # this question is a plain head command: the first step is `look`
 
     def reply(
         self,
@@ -275,6 +296,7 @@ class RobotBrain:
         self.history.append(user_msg)
         mark = len(self.history) - 1
         self._inflight = (mark, user_msg)
+        self._must_look = head_command(question) and "look" in self.actions
         self.emotion = "neutral"
         spoken: list[str] = []
         error: tuple[str, str] | None = None
@@ -339,9 +361,13 @@ class RobotBrain:
                 max_tokens=500,  # backstop; the sentence limit does the real work (abilities' arguments need room)
                 messages=[{"role": "system", "content": personality.SYSTEM_PROMPT}, *self.history],
                 tools=[*TOOLS, *self.extra_tools()] if self.actions else openai.NOT_GIVEN,
+                # A plain head command: the first step is `look`, whatever the model would rather do; after it he
+                # says what he did as usual.
+                tool_choice={"type": "function", "function": {"name": "look"}} if self._must_look else openai.NOT_GIVEN,
                 stream=True,
                 extra_body=self._extra,
             )
+            self._must_look = False
             buf = ""                 # text not yet released as a sentence
             quiet = self.wordless()
             held: list[str] | None = [] if quiet else None   # sentences waiting to see if a wordless call follows
