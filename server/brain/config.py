@@ -83,7 +83,7 @@ PORT = 8765
 #                 Lifts a muffled voice; too much sounds thin and hissy.
 # The console page has sliders for level / bass cut / presence that apply
 # live; set the winners here to keep them.
-TTS_VOICE_ID = "6dd07916890445e59c5f019ad0fc7879"
+TTS_VOICE_ID = "7cd64379213e445d8cd026dadb903773"
 TTS_MODEL = ""    # Fish's model (its `model` header): "" = Fish's default, "drama-3" = Drama 3. A character sets its own
 TTS_ACTING = False  # the voice model performs [directions] and <whisper>...</whisper> (Drama 3), so they're kept in
 TTS_TEMPERATURE = 0.4
