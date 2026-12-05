@@ -341,10 +341,19 @@ cd server
 It needs `ROBOT_TOKEN` set in `server/.env`, and on a Mac your terminal
 needs the camera and microphone (System Settings > Privacy & Security).
 Leave the dashboard's camera rotation as it is: the virtual robot turns its
-picture to match. There's no head or face yet: head moves, emotions and
-drawings are printed in its terminal, and `look` doesn't change the
-picture. Stop it (Ctrl-C) before you connect the real robot, since the
-brain takes one robot at a time.
+picture to match. `--mic` and `--speaker` pick audio devices by part of
+their name (`--list` shows them); with a Mac's lid closed its own mic is
+off, so pick another.
+
+The head: the picture is a window cut out of the webcam's wider view, and
+turning the head slides it, at the real neck's speed and by the same angle
+per degree as the real camera. So "Rocky, look left" sees somewhere new,
+and "Rocky, track me" follows you around the frame. The webcam only sees
+so far (the start-up line says how far): past that the picture stops at
+its edge. `--window 0.6` turns further, `--window 0.9` shows more at once.
+There's no face yet: emotions and drawings are printed in its terminal.
+Stop it (Ctrl-C) before you connect the real robot, since the brain takes
+one robot at a time.
 
 ## Connect the robot to the brain
 

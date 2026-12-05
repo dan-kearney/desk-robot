@@ -8,15 +8,21 @@ server/.env, camera JPEGs while the brain asks for them, a sharp still for each 
 `mic` is on, and Rocky's voice played on this computer, answered with `speak_done` once it has played out. The
 brain can't tell it from the real robot, so it runs exactly the code it runs for the robot.
 
-Stage 1 of the virtual robot: there is no head and no face yet. Head moves, emotions and drawings are printed, not
-shown. `look` succeeds but the picture doesn't change, so face tracking just pushes the head to its limit.
+The head (stage 2): a webcam can't turn, so the picture is a window cut out of the webcam's wider view, and turning
+the head slides the window, at the speed the real neck moves (the brain's own copy of the firmware's motion). One
+degree of head turn moves the picture as far as it would on the real robot (TRACK_HFOV / TRACK_VFOV in
+brain/config.py), so `look` sees somewhere new and face tracking settles on your face like the real one. The webcam
+only sees so far: past its edge the head still turns, and the picture stops at the edge. --window sets how much of
+the webcam's height the window is (0.5-1, default 0.75): smaller turns further, larger shows more at once.
+
+No face yet: emotions and drawings are printed, not shown.
 
 The camera picture: the real camera sits on its side in the head, and the brain turns every frame upright
 (camera rotation in the dashboard's Settings, CAMERA_MIRROR in brain/config.py). This sends the webcam picture
 turned the opposite way, so after the brain's turn it comes out upright, in the robot's own portrait shape. Leave
 the dashboard's camera rotation as it is.
 
-Options: --camera N (which webcam, default 0), --mic NAME and --speaker NAME (part of a device's name; the mic
+Options: --camera N (which webcam, default 0), --window F (see above), --mic NAME and --speaker NAME (part of a device's name; the mic
 defaults to MIC_DEVICE in server/.env, else the system's), --url ws://host:port (default ws://127.0.0.1:8765), --list
 (the webcams and audio devices it can see). On a Mac with the lid closed the built-in mic is off: pick another.
 """
@@ -36,6 +42,7 @@ import sounddevice as sd
 import websockets
 
 from brain import config, settings   # config loads server/.env (ROBOT_TOKEN) into the environment
+from brain.tracker import Motion      # the brain's copy of how the firmware moves the neck
 
 RATE = 16_000                  # the robot's audio, both ways: 16 kHz mono signed 16-bit little-endian
 MIC_FRAME = 480                # 30 ms per mic frame, as the robot sends it
@@ -62,19 +69,57 @@ def audio_device(name: str | None, kind: str) -> int | None:
     raise SystemExit(f"no {kind} device called {name!r}; there are: " + ", ".join(n for _, n in found))
 
 
+# ── The neck ────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+class Neck:
+    """Where the head points, moving to each command at the real neck's speed and acceleration. Read from the camera
+    threads and set from the connection, so it has a lock."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.axes = {"pan": Motion(config.TRACK_PAN_SPEED, config.TRACK_PAN_ACCEL),
+                     "tilt": Motion(config.TRACK_TILT_SPEED, config.TRACK_TILT_ACCEL)}
+        self.limits = {"pan": (-config.TRACK_PAN_LIMIT, config.TRACK_PAN_LIMIT),
+                       "tilt": (config.TRACK_TILT_MIN, config.TRACK_TILT_MAX)}
+
+    def move(self, axis: str, deg: float) -> None:
+        lo, hi = self.limits[axis]
+        with self.lock:
+            self.axes[axis].set_target(max(lo, min(hi, float(deg))), time.time())
+
+    def speed(self, axis: str, speed: float, accel: float) -> None:
+        """The `motion` message: dances run the neck faster, then put the everyday limits back."""
+        with self.lock:
+            m = self.axes[axis]
+            m.advance(time.time())
+            if speed > 0:
+                m.speed = speed
+            if accel > 0:
+                m.accel = accel
+
+    def pose(self) -> tuple[float, float]:
+        now = time.time()
+        with self.lock:
+            for m in self.axes.values():
+                m.advance(now)
+            return self.axes["pan"].pos, self.axes["tilt"].pos
+
+
 # ── The camera ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
 class Camera:
     """The webcam, read on its own thread so a slow camera never holds up the connection. Pictures come out shaped
     and turned like the real robot's sensor, so the brain's own turn makes them upright."""
 
-    def __init__(self, index: int) -> None:
+    def __init__(self, index: int, neck: Neck | None = None, window: float = 0.75) -> None:
+        self.neck = neck
+        self.window = max(0.3, min(1.0, window))
         self.cap = cv2.VideoCapture(index)
         if not self.cap.isOpened():
             raise SystemExit(f"can't open webcam {index} (on a Mac: System Settings > Privacy & Security > Camera, "
                              "let your terminal use it; --list shows the webcams)")
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)   # as wide as it goes: the window slides across it
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
         self.lock = threading.Lock()
         self.latest: np.ndarray | None = None
         self.rotate, self.mirror = 270, True
@@ -111,7 +156,7 @@ class Camera:
         w, h = size
         # What the brain shows after its turn: the sensor's shape, on its side when the turn is a quarter.
         out_w, out_h = (h, w) if self.rotate in (90, 270) else (w, h)
-        img = _crop_to(img, out_w / out_h)
+        img = self._look(img, out_w / out_h)
         img = cv2.resize(img, (out_w, out_h), interpolation=cv2.INTER_AREA)
         # Undo what the brain will do (turn clockwise, then mirror): mirror first, then turn the other way.
         if self.mirror:
@@ -123,16 +168,58 @@ class Camera:
         return buf.tobytes() if ok else None
 
 
-def _crop_to(img: np.ndarray, aspect: float) -> np.ndarray:
-    """The middle of the picture at this width/height ratio."""
-    h, w = img.shape[:2]
-    if w / h > aspect:
-        cw = int(round(h * aspect))
-        x = (w - cw) // 2
-        return img[:, x:x + cw]
-    ch = int(round(w / aspect))
-    y = (h - ch) // 2
-    return img[y:y + ch]
+    def fovs(self) -> tuple[float, float]:
+        """The real camera's field of view across and up the upright picture, in head degrees (a quarter turn swaps
+        the sensor's wide and narrow sides, as in tracker.py)."""
+        if self.rotate % 180:
+            return config.TRACK_VFOV, config.TRACK_HFOV
+        return config.TRACK_HFOV, config.TRACK_VFOV
+
+    def window_size(self, frame_w: int, frame_h: int, aspect: float) -> tuple[float, float]:
+        """The window's width and height in webcam pixels: `window` of the webcam's height, at the robot's aspect."""
+        ch = frame_h * self.window
+        cw = ch * aspect
+        if cw > frame_w * self.window:      # a tall window on a narrow webcam: fit the width instead
+            cw = frame_w * self.window
+            ch = cw / aspect
+        return cw, ch
+
+    def reach(self, frame_w: int, frame_h: int, aspect: float) -> tuple[float, float]:
+        """How far the head can turn (pan, tilt, either way, in degrees) before the window meets the webcam's edge."""
+        cw, ch = self.window_size(frame_w, frame_h, aspect)
+        fov_x, fov_y = self.fovs()
+        return (frame_w - cw) / 2 / (cw / fov_x), (frame_h - ch) / 2 / (ch / fov_y)
+
+    def _look(self, img: np.ndarray, aspect: float) -> np.ndarray:
+        """The window of the webcam picture the head points at. Turning right (pan +) moves the window right, so the
+        room moves left in the picture; looking up (tilt +) moves it up, so the room moves down: config.py's check
+        for a real head."""
+        h, w = img.shape[:2]
+        cw, ch = self.window_size(w, h, aspect)
+        fov_x, fov_y = self.fovs()
+        pan, tilt = self.neck.pose() if self.neck is not None else (0.0, 0.0)
+        cx = w / 2 + pan * cw / fov_x
+        cy = h / 2 - tilt * ch / fov_y
+        cx = max(cw / 2, min(w - cw / 2, cx))     # past the webcam's edge: the picture stops there
+        cy = max(ch / 2, min(h - ch / 2, cy))
+        x0, y0 = int(round(cx - cw / 2)), int(round(cy - ch / 2))
+        return img[y0:y0 + int(round(ch)), x0:x0 + int(round(cw))]
+
+    def describe(self) -> str:
+        """The webcam's size and how far the head can look in it, for the start-up line."""
+        for _ in range(40):
+            with self.lock:
+                img = self.latest
+            if img is not None:
+                break
+            time.sleep(0.05)
+        else:
+            return "no picture from the webcam yet"
+        self._refresh_turn()
+        h, w = img.shape[:2]
+        aspect = 3 / 4 if self.rotate in (90, 270) else 4 / 3
+        rp, rt = self.reach(w, h, aspect)
+        return f"webcam {w}x{h}; the head can look about {rp:.0f}° left/right and {rt:.0f}° up/down in it"
 
 
 # ── The speaker ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -186,6 +273,7 @@ class Speaker:
 class VirtualRobot:
     def __init__(self, url: str, camera: Camera, mic: int | None = None, speaker: int | None = None) -> None:
         self.url = url
+        self.neck = camera.neck or Neck()
         self.mic_device, self.speaker_device = mic, speaker
         self.camera = camera
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -283,7 +371,16 @@ class VirtualRobot:
             except (TypeError, ValueError):
                 pass
         elif kind in ("pan", "tilt"):
-            log(f"head: {kind} {event.get('deg')}°")
+            try:
+                self.neck.move(kind, float(event.get("deg")))
+            except (TypeError, ValueError):
+                pass
+        elif kind == "motion":
+            try:
+                self.neck.speed(event.get("axis") if event.get("axis") in ("pan", "tilt") else "pan",
+                                float(event.get("speed") or 0), float(event.get("accel") or 0))
+            except (TypeError, ValueError):
+                pass
         elif kind == "emotion":
             log(f"face: {event.get('name')}")
         elif kind == "asleep":
@@ -315,7 +412,7 @@ class VirtualRobot:
 
     async def _heartbeat(self, ws) -> None:
         while True:
-            await ws.send(json.dumps({"type": "state", "pan": 0.0, "emotion": "neutral"}))
+            await ws.send(json.dumps({"type": "state", "pan": round(self.neck.pose()[0], 1), "emotion": "neutral"}))
             await asyncio.sleep(5)
 
     def _start_mic(self) -> None:
@@ -369,6 +466,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="A virtual robot: this computer's webcam, mic and speakers.")
     p.add_argument("--camera", type=int, default=0, help="which webcam (default 0)")
     p.add_argument("--url", default="ws://127.0.0.1:8765", help="the brain (default ws://127.0.0.1:8765)")
+    p.add_argument("--window", type=float, default=0.75,
+                   help="how much of the webcam's height the head's view is, 0.5-1 (default 0.75)")
     p.add_argument("--mic", default=os.environ.get("MIC_DEVICE") or "",
                    help="microphone, by part of its name (default: MIC_DEVICE in server/.env, else the system's)")
     p.add_argument("--speaker", default="", help="speaker, by part of its name (default: the system's)")
@@ -377,8 +476,9 @@ def main() -> None:
     if args.list:
         list_devices()
         return
-    robot = VirtualRobot(args.url, Camera(args.camera), audio_device(args.mic, "input"),
-                         audio_device(args.speaker, "output"))
+    camera = Camera(args.camera, Neck(), args.window)
+    log(camera.describe())
+    robot = VirtualRobot(args.url, camera, audio_device(args.mic, "input"), audio_device(args.speaker, "output"))
     try:
         asyncio.run(robot.run())
     except KeyboardInterrupt:

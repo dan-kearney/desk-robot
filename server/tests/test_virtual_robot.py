@@ -12,6 +12,7 @@ import numpy as np
 import websockets
 
 import virtual_robot as vr
+from brain import config
 from brain.eyes import rotate_jpeg
 
 
@@ -24,8 +25,9 @@ def test_picture() -> np.ndarray:
     return img
 
 
-def fake_camera(img: np.ndarray, rotate: int, mirror: bool) -> vr.Camera:
+def fake_camera(img: np.ndarray, rotate: int, mirror: bool, neck=None, window: float = 0.75) -> vr.Camera:
     cam = vr.Camera.__new__(vr.Camera)       # no webcam: skip __init__
+    cam.neck, cam.window = neck, window
     cam.lock = mock.MagicMock()
     cam.latest = img
     cam.rotate, cam.mirror = rotate, mirror
@@ -69,6 +71,96 @@ class PictureTests(unittest.TestCase):
                     blues = np.where((seen[:, 5, 0] > 200) & (seen[:, 5, 2] < 80))[0]
                     self.assertTrue(len(reds) and reds.mean() < w / 2, "the red stripe stays left of the middle")
                     self.assertTrue(len(blues) and blues.mean() < h / 2, "the blue band stays in the top half")
+
+
+def dot_scene() -> np.ndarray:
+    """A 1920x1080 webcam picture: grey, with one white dot in the middle."""
+    img = np.full((1080, 1920, 3), 90, np.uint8)
+    cv2.circle(img, (960, 540), 12, (255, 255, 255), -1)
+    return img
+
+
+def dot_in_brains_view(cam: vr.Camera) -> tuple[float, float]:
+    """Where the dot is in the upright picture the brain makes of the virtual robot's frame."""
+    sent = cam.jpeg((640, 480), 95)
+    seen = cv2.imdecode(np.frombuffer(rotate_jpeg(sent, cam.rotate, cam.mirror), np.uint8), cv2.IMREAD_GRAYSCALE)
+    ys, xs = np.where(seen > 200)
+    return float(xs.mean()), float(ys.mean())
+
+
+class StillNeck:
+    """A neck that's already where it was told to be."""
+    def __init__(self, pan=0.0, tilt=0.0):
+        self.pan, self.tilt = pan, tilt
+
+    def pose(self):
+        return self.pan, self.tilt
+
+
+class HeadTests(unittest.TestCase):
+    def test_turning_moves_the_room_the_way_the_real_head_does(self):
+        # config.py's check for a real head: pan 15 shifts the room LEFT in the picture, tilt 15 shifts it DOWN.
+        for rotate, mirror in ((270, True), (0, False), (90, True)):
+            with self.subTest(rotate=rotate, mirror=mirror):
+                neck = StillNeck()
+                cam = fake_camera(dot_scene(), rotate, mirror, neck)
+                x0, y0 = dot_in_brains_view(cam)
+                neck.pan = 15
+                x1, y1 = dot_in_brains_view(cam)
+                neck.pan, neck.tilt = 0, 15
+                x2, y2 = dot_in_brains_view(cam)
+                self.assertLess(x1, x0 - 20, "pan right: the room moves left")
+                self.assertAlmostEqual(y1, y0, delta=2)
+                self.assertGreater(y2, y0 + 20, "tilt up: the room moves down")
+                self.assertAlmostEqual(x2, x0, delta=2)
+
+    def test_a_degree_moves_as_far_as_on_the_real_robot(self):
+        # The tracker turns a face's place in the picture into head degrees with TRACK_HFOV/VFOV: the window has to
+        # move by the same rule, or tracking overshoots or crawls.
+        neck = StillNeck()
+        cam = fake_camera(dot_scene(), 270, True, neck)
+        fov_x, fov_y = cam.fovs()                  # (92, 104) with the camera on its side
+        x0, y0 = dot_in_brains_view(cam)
+        neck.pan = 10
+        x1, _ = dot_in_brains_view(cam)
+        neck.pan, neck.tilt = 0, 8
+        _, y2 = dot_in_brains_view(cam)
+        self.assertAlmostEqual(x0 - x1, 10 * 480 / fov_x, delta=3)     # the brain's picture is 480 wide
+        self.assertAlmostEqual(y2 - y0, 8 * 640 / fov_y, delta=3)      # and 640 high
+
+    def test_past_the_webcams_edge_the_picture_stops(self):
+        neck = StillNeck()
+        cam = fake_camera(dot_scene(), 270, True, neck)
+        reach_pan, reach_tilt = cam.reach(1920, 1080, 3 / 4)
+        self.assertGreater(reach_pan, 60, "most of the neck's turn fits in a 16:9 webcam")
+        for axis, reach in (("pan", reach_pan), ("tilt", reach_tilt)):
+            with self.subTest(axis=axis):
+                setattr(neck, axis, reach + 5)
+                at_edge = cam._look(dot_scene(), 3 / 4)
+                setattr(neck, axis, reach + 50)
+                beyond = cam._look(dot_scene(), 3 / 4)
+                setattr(neck, axis, 0)
+                self.assertTrue(np.array_equal(at_edge, beyond), "past the edge the picture stays put")
+
+    def test_the_neck_moves_at_the_real_speed_and_stops_at_its_limits(self):
+        clock = [1000.0]
+        with mock.patch("time.time", lambda: clock[0]):
+            neck = vr.Neck()
+            neck.move("pan", 60)
+            self.assertAlmostEqual(neck.pose()[0], 0.0, delta=0.5, msg="it doesn't jump there")
+            clock[0] += 0.2
+            mid = neck.pose()[0]
+            self.assertTrue(0 < mid < 60, mid)
+            clock[0] += 2.0
+            self.assertAlmostEqual(neck.pose()[0], 60.0, delta=0.1)
+            neck.move("pan", 500)
+            neck.move("tilt", -500)
+            clock[0] += 5.0
+            self.assertEqual(neck.pose(), (config.TRACK_PAN_LIMIT, config.TRACK_TILT_MIN))
+            neck.speed("pan", 450, 4000)            # a dance: faster
+            neck.move("pan", 0)
+            clock[0] += 0.3
+            self.assertLess(neck.pose()[0], 5.0)
 
 
 class ProtocolTests(unittest.TestCase):
