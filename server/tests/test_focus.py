@@ -2,6 +2,7 @@
 API's answers (no calls to it here: the looks are made up)."""
 
 import asyncio
+import os
 import unittest
 from unittest import mock
 
@@ -142,11 +143,13 @@ class SessionTests(unittest.TestCase):
     def test_a_refused_key_stops_it(self):
         resp = mock.Mock(status_code=401, headers={}, request=mock.Mock())
         err = openai.AuthenticationError("bad key", response=resp, body=None)
-        with mock.patch("builtins.print"):
-            f, reacted = run_session([err])
-        self.assertFalse(f.active)
-        self.assertIn("OPENAI_API_KEY", f.error)
-        self.assertEqual(reacted, [])
+        for env, key in (({"OPENAI_API_KEY": "sk-x"}, "OPENAI_API_KEY"),
+                         ({"OPENAI_API_KEY": "", "LLM_API_KEY": "k"}, "LLM_API_KEY")):
+            with self.subTest(key=key), mock.patch.dict(os.environ, env), mock.patch("builtins.print"):
+                f, reacted = run_session([err])
+                self.assertFalse(f.active)
+                self.assertIn(key, f.error, "names the key that was refused")
+                self.assertEqual(reacted, [])
 
     def test_a_failed_look_is_skipped(self):
         with mock.patch("builtins.print"):

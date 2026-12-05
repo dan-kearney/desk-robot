@@ -1,7 +1,7 @@
 """Focus mode: a focus session where Rocky keeps you off your phone.
 
 You start one by voice ("Rocky, help me focus for 25 minutes": the model calls `focus_mode`) or from the dashboard's
-Focus card. Every FOCUS_CHECK_EVERY seconds the camera's newest frame goes to OpenAI's Decisions API (decisions.py)
+Focus card. Every FOCUS_CHECK_EVERY seconds the camera's newest frame goes to OpenAI's Decisions API (decisions.py; or the language model)
 with one question: is the person using a phone? It answers with a probability.
 
 A glance at a notification is fine: he only reacts after FOCUS_STREAK looks in a row at FOCUS_PHONE_PROB or more
@@ -207,7 +207,7 @@ class Focus:
                 try:
                     answers = await loop.run_in_executor(None, self.decide, jpeg)
                 except (openai.AuthenticationError, openai.PermissionDeniedError) as e:
-                    self.error = f"OpenAI refused the key ({e.status_code}): check OPENAI_API_KEY in server/.env"
+                    self.error = f"{decisions.who()} refused the key ({e.status_code}): check {decisions.key_name()} in server/.env"
                     print(f"focus: {self.error} — stopping")
                     self.active = False
                     return

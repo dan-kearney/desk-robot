@@ -3,7 +3,7 @@
 The model turns what you ask into one yes/no question about a camera picture (the `watch_for` ability: "Is the water
 in the pot boiling: bubbling, or with steam pouring off it?"; asking for "large bubbles breaking all over the
 surface" scored 0.0 on a boiling pot his camera saw from the side, 2026-11-20). Every WATCH_CHECK_EVERY
-seconds the camera's newest frame goes to OpenAI's Decisions API (decisions.py) with that question. It needs to show
+seconds the camera's newest frame goes to OpenAI's Decisions API (decisions.py; or the language model) with that question. It needs to show
 in the picture: from the counter, a boiling pot's bubbles are glare on a surface the camera sees nearly edge-on (0.00-0.12
 on a pot boiling hard, with sharp stills too, 2026-11-22), so he can't tell from there. Once a look has
 seen it not so (below WATCH_NO_PROB: you walking out of the room you asked him to watch isn't someone coming in), and
@@ -220,14 +220,14 @@ class Watcher:
                 try:
                     p = await loop.run_in_executor(None, self.decide, self.question, jpeg)
                 except (openai.AuthenticationError, openai.PermissionDeniedError) as e:
-                    return await self._fail(run, f"OpenAI refused the key ({e.status_code})")
+                    return await self._fail(run, f"{decisions.who()} refused the key ({e.status_code})")
                 except Exception as e:     # no internet, a slow answer, a hiccup: try the next look
                     failures += 1
                     self.error = str(e)[:160]
                     if failures == 1:
                         print(f"watch: a look failed ({self.error})")
                     if failures >= config.WATCH_MAX_FAILURES:
-                        return await self._fail(run, "the internet or OpenAI stopped answering")
+                        return await self._fail(run, f"the internet or {decisions.who()} stopped answering")
                 else:
                     failures = 0
                     self.checks += 1

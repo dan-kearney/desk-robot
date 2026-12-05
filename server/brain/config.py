@@ -250,12 +250,18 @@ CAMERA_WORDS = [
 BODY_LANGUAGE = True
 
 # Focus mode (focus.py): during a focus session he checks the camera picture every few seconds with OpenAI's
-# Decisions API (decisions.py; OPENAI_API_KEY in server/.env) and tells you off when you're on your phone. A frame
+# Decisions API (decisions.py; OPENAI_API_KEY in server/.env), or without that key the language model he talks
+# with, and tells you off when you're on your phone. A frame
 # is ~640 tokens: a 25-minute session costs about 3 cents. Start it by voice ("help me focus for 25 minutes") or the
 # dashboard's Focus card.
 DECISIONS_MODEL = "gpt-6-luna"     # the only model the Decisions API runs (2026-11)
 DECISIONS_BASE_URL = "https://api.openai.com/v1"
 DECISIONS_TIMEOUT = 5.0            # s; it answers in under 1, and a late answer is about an old picture
+# Without OPENAI_API_KEY the same looks go to the language model he talks with (LLM_API_KEY), asked for the
+# probability as a number: slower (1-2 s), so it gets longer. DECISIONS_LLM_MODEL picks another model for it on the
+# same provider (a faster or cheaper one that takes pictures); empty = MODEL.
+DECISIONS_MODEL_TIMEOUT = 8.0
+DECISIONS_LLM_MODEL = os.environ.get("DECISIONS_LLM_MODEL") or ""
 FOCUS_MINUTES = 25.0               # a session's length when none is asked for
 FOCUS_CHECK_EVERY = 3.0            # s between looks
 FOCUS_PHONE_PROB = 0.8             # a look counts as "on the phone" at this probability or more
@@ -269,7 +275,7 @@ FOCUS_STOP_PHRASES = ["stop focus", "end focus", "stop the focus", "end the focu
                       "stop focusing", "focus off", "turn off focus"]
 
 # Watching for something ("Rocky, tell me when the water boils", brain/watch.py): a yes/no question about the camera
-# picture, asked of the Decisions API every few seconds (needs OPENAI_API_KEY, like focus mode).
+# picture, asked every few seconds the same way as focus mode (the Decisions API, or the language model).
 WATCH_MINUTES = 30.0               # how long he watches when no time is asked for
 WATCH_CHECK_EVERY = 3.0            # s between looks
 WATCH_LOG_EVERY_LOOK = False       # print every look's score (True, for testing; False: only 0.5 and up)

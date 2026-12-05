@@ -1636,7 +1636,7 @@ const FaceKit = (() => {
     st.textContent = f.active ? mmss(f.left_s) + " left" : "off";
     st.className = "sonar-state" + (f.active ? " hot" : "");
     note.classList.toggle("warn", !f.available || !!f.error);
-    if (!f.available) { note.textContent = "Needs OPENAI_API_KEY in server/.env (then restart the server)."; return; }
+    if (!f.available) { note.textContent = "Needs LLM_API_KEY or OPENAI_API_KEY in server/.env (then restart the server)."; return; }
     if (f.error) { note.textContent = f.error; return; }
     if (!f.active) { if (note.innerHTML !== focusHint) note.innerHTML = focusHint; return; }
     const phone = f.phone == null ? "—" : Math.round(f.phone * 100) + "%";

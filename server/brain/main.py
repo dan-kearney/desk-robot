@@ -1593,7 +1593,7 @@ async def _console_command(action: str, payload: dict) -> dict:
         # the dashboard's Focus card: {"on": true, "minutes": 25} starts a session, {"on": false} ends it
         if payload.get("on", True):
             if not decisions.available():
-                raise ValueError("focus mode needs OPENAI_API_KEY in server/.env (then restart the server)")
+                raise ValueError("focus mode needs LLM_API_KEY or OPENAI_API_KEY in server/.env (then restart the server)")
             if robot_socket is None:
                 raise ValueError("the robot isn't connected: focus mode watches through its camera")
             await start_focus(_number(payload, "minutes", 1, 180), announce=True)
@@ -1857,7 +1857,7 @@ async def main() -> None:
     brain = RobotBrain(
         ABILITIES, quick=computer.QUICK,
         extra_tools=lambda: computer.tools(computer.controller) + (
-            [focus_mode.TOOL, watch_mode.TOOL] if decisions.available() else []),   # both need the Decisions API
+            [focus_mode.TOOL, watch_mode.TOOL] if decisions.available() else []),   # both need decisions.py: a key for it
         # Pictionary: he never names the drawing up now, and says nothing before checking a guess (he'd guess the
         # result, or the answer)
         unsayable=lambda sentence: game.playing and pictionary.names(game.secret, sentence),
