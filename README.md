@@ -261,7 +261,8 @@ Open `server/.env` and fill in:
 - `ROBOT_TOKEN`: any random string. The robot will need the same one. Make
   one with `python3 -c "import secrets; print(secrets.token_hex(16))"`.
 - `FISH_AUDIO_API_KEY`: optional, for the cloned voice.
-- `OPENAI_API_KEY`: optional, for [focus mode](#focus-mode) and ["tell me when"](#tell-me-when).
+- `OPENAI_API_KEY`: optional, a faster way to check the camera for [focus mode](#focus-mode) and
+  ["tell me when"](#tell-me-when). Without it they use your language model.
 
 Then start the dashboard, from the `server` folder:
 
@@ -323,6 +324,27 @@ To have the dashboard there whenever you log in, run
 
 The brain also serves the Live part on <http://localhost:8767/> by itself,
 without settings or server buttons.
+
+### Try it without the robot: the virtual robot
+
+`server/virtual_robot.py` stands in for the robot with your computer's
+webcam, microphone and speakers. It connects to the brain exactly as the
+robot does, so seeing, waving to wake him, focus mode and "tell me when"
+all work before you've built anything. With the brain running (above),
+in a second terminal:
+
+```bash
+cd server
+.venv/bin/python virtual_robot.py          # --camera 1 for another webcam, --list to see them
+```
+
+It needs `ROBOT_TOKEN` set in `server/.env`, and on a Mac your terminal
+needs the camera and microphone (System Settings > Privacy & Security).
+Leave the dashboard's camera rotation as it is: the virtual robot turns its
+picture to match. There's no head or face yet: head moves, emotions and
+drawings are printed in its terminal, and `look` doesn't change the
+picture. Stop it (Ctrl-C) before you connect the real robot, since the
+brain takes one robot at a time.
 
 ## Connect the robot to the brain
 
@@ -525,8 +547,16 @@ that stays at 80% or more for three checks in a row. The question is in
 `server/brain/focus.py`, and the thresholds are the `FOCUS_` settings in
 `server/brain/config.py`.
 
-**OpenAI key** (separate from your language-model key, even if that's
-OpenAI too):
+**Without an OpenAI key** the same question goes to your language model
+(`LLM_API_KEY`, whichever provider), which is asked to reply with the
+probability as a number. Nothing to set up. It's slower, 1 to 2 seconds a
+check, and its numbers are an estimate rather than measured, but the checks
+are 3 seconds apart and he only reacts to several in a row. Set
+`DECISIONS_LLM_MODEL` in `server/.env` to use a different model on the same
+provider for the checks.
+
+**OpenAI key**, for the faster Decisions API (separate from your
+language-model key, even if that's OpenAI too):
 
 1. Sign in at [platform.openai.com](https://platform.openai.com) and add a
    payment method under **Billing**. There is no free tier for this API.
@@ -538,7 +568,7 @@ OpenAI too):
 3. Restart the server (**Restart** in the dashboard's header). The Focus
    card's **Start focus** button works once the key is found.
 
-Without the key the Focus card says so, and he doesn't offer focus sessions
+With neither key the Focus card says so, and he doesn't offer focus sessions
 by voice. The robot has to be connected, since he watches through its camera.
 
 ### Tell me when
@@ -547,7 +577,7 @@ Point him at something and say **"Rocky, let me know when my cat comes
 back"**. Other examples: "tell me when someone comes in", "tell me when the
 print is done, it's to your left". He turns your words into one yes-or-no
 question about the camera picture ("is there a cat in the picture?"). Every 3 seconds
-the newest frame goes to the same Decisions API as focus mode. When the answer
+the newest frame goes to the same Decisions API as focus mode (or your language model, without an OpenAI key). When the answer
 is 80% or more twice in a row, he tells you, in his own words. It only counts
 after a check where it isn't so yet, so "tell me when someone comes in" isn't
 set off by you walking out. If you don't
@@ -783,7 +813,7 @@ what Rocky is told he can do. A different screen driver goes near the top of
   `mouth.py` turns text into audio with Fish Audio and levels it for the
   small speaker. `tracker.py` follows faces with OpenCV. `perception.py`
   notices faces and a wave. `focus.py` runs focus sessions, asking OpenAI's
-  Decisions API about the camera frame through `decisions.py`, and `watch.py`
+  Decisions API (or the language model) about the camera frame through `decisions.py`, and `watch.py`
   watches for whatever you asked ("tell me when") the same way. `drawing.py`
   turns the model's strokes into the pictures his face draws, and
   `pictionary.py` picks what he draws in Pictionary and keeps score. `eyes.py` serves
