@@ -1482,10 +1482,10 @@ async def converse(question: str, ended_at: float | None = None, heard_at: float
         tl.mark("picture")
     if camera_wanted and jpeg is None:
         print("  (camera has no fresh frame — telling him he can't see right now)")
-    # The face detector's note, only next to a picture (a question about seeing, or one along for context): with
-    # other questions it only invited him to talk about how you look in answers that had nothing to do with it.
+    # The face detector's note, only with a question about seeing: next to a context picture, or with no picture, it
+    # only invited him to talk about how you look ("Dan is bowing his head...") in answers about something else.
     notes = perception.describe() \
-        if perception is not None and config.PERCEPTION and (camera_wanted or jpeg is not None) else ""
+        if perception is not None and config.PERCEPTION and camera_wanted and jpeg is not None else ""
     if notes:
         print("  " + notes)
     reply = SpokenReply(loop, tl)

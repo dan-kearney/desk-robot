@@ -308,7 +308,7 @@ class RobotBrain:
         if notes:
             content.append({"type": "text", "text": notes})
         if jpeg is not None and passive:
-            content.append({"type": "text", "text": "(Live picture from your camera, taken just now, for context. Use it if it helps; don't describe it unless the question is about it.)"})
+            content.append({"type": "text", "text": "(Background only: a picture from your camera, taken just now, in case the question needs it. Unless the question is about what you see, don't describe it or mention it, and say nothing about your human's pose, face, hands, clothes or what they seem to be doing.)"})
             content.append(_image_part(jpeg))
         elif jpeg is not None:
             content.append({"type": "text", "text": "(Live picture from your camera, taken just now, because the question seems to be about what you can see. If it isn't, ignore the picture and don't mention it.)"})
