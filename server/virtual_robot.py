@@ -17,6 +17,12 @@ the webcam's height the window is (0.5-1, default 0.75): smaller turns further, 
 
 No face yet: emotions and drawings are printed, not shown.
 
+Talking over him (echo cancelling): the mic stays open while Rocky speaks, so you can cut in. His own voice, coming
+out of the speaker and back into the mic, is taken out first by WebRTC's echo canceller (the one browsers use for
+calls; the `livekit` package), fed with exactly what the speaker played. The hello says `"aec": true`, and the
+brain then listens while he talks and stops him (`speak_stop`) when you do. Without livekit installed, or with
+--no-aec, it works as before: the brain mutes the mic while he speaks.
+
 The camera picture: the real camera sits on its side in the head, and the brain turns every frame upright
 (camera rotation in the dashboard's Settings, CAMERA_MIRROR in brain/config.py). This sends the webcam picture
 turned the opposite way, so after the brain's turn it comes out upright, in the robot's own portrait shape. Leave
@@ -44,6 +50,7 @@ import websockets
 from brain import config, settings   # config loads server/.env (ROBOT_TOKEN) into the environment
 from brain.tracker import Motion      # the brain's copy of how the firmware moves the neck
 
+AEC_FRAME = 160                # the echo canceller works on 10 ms frames
 RATE = 16_000                  # the robot's audio, both ways: 16 kHz mono signed 16-bit little-endian
 MIC_FRAME = 480                # 30 ms per mic frame, as the robot sends it
 STREAM_SIZES = {"qvga": (320, 240), "vga": (640, 480)}
@@ -230,9 +237,11 @@ class Speaker:
 
     def __init__(self, on_done, device: int | None = None) -> None:
         self.on_done = on_done            # called from the audio thread when a reply has played out
+        self.echo: EchoCanceller | None = None   # told everything that's played, when there is one
         self.lock = threading.Lock()
         self.buf = bytearray()
         self.ended = True                 # speak_end seen for the current reply
+        self.dropping = False             # cut off: audio still on its way is thrown away until the next reply
         self.volume = 0.7
         self.stream = sd.RawOutputStream(samplerate=RATE, channels=1, dtype="int16", callback=self._play,
                                          device=device)
@@ -242,14 +251,23 @@ class Speaker:
         with self.lock:
             self.buf.clear()
             self.ended = False
+            self.dropping = False
 
     def audio(self, pcm: bytes) -> None:
         with self.lock:
-            self.buf += pcm
+            if not self.dropping:
+                self.buf += pcm
 
     def end(self) -> None:
         with self.lock:
             self.ended = True
+
+    def stop(self) -> None:
+        """Cut off: drop what hasn't played yet."""
+        with self.lock:
+            self.buf.clear()
+            self.ended = True
+            self.dropping = True
 
     def _play(self, out, frames, _time, _status) -> None:
         want = frames * 2
@@ -264,15 +282,79 @@ class Speaker:
             chunk = np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
         out[:len(chunk)] = chunk
         out[len(chunk):] = b"\x00" * (want - len(chunk))
+        if self.echo is not None:
+            self.echo.played(bytes(out))
         if done:
             self.on_done()
+
+
+class EchoCanceller:
+    """Takes Rocky's voice out of what the mic hears. The speaker hands over everything it plays (silence too, so
+    the two stay lined up); the mic, before each frame of its own, feeds those to the canceller as the far end. Only
+    the mic's thread calls into WebRTC. `delay_ms` is the speaker's latency plus the mic's: how long after a sample
+    is played the mic hears it. WebRTC finds the exact delay itself, so this is a starting point."""
+
+    BYTES = AEC_FRAME * 2
+
+    def __init__(self, delay_ms: int, apm=None, frame=None) -> None:
+        if apm is None:
+            from livekit import rtc       # optional: pip install livekit
+            apm = rtc.AudioProcessingModule(echo_cancellation=True, noise_suppression=True, high_pass_filter=True)
+            frame = rtc.AudioFrame
+        self.apm, self._frame = apm, frame
+        self.delay_ms = max(0, int(delay_ms))
+        self.lock = threading.Lock()
+        self.far: list[bytes] = []
+        self._far_part = b""
+        self._near_part = b""
+
+    def played(self, pcm: bytes) -> None:
+        """What the speaker just played (its thread)."""
+        with self.lock:
+            data = self._far_part + pcm
+            whole = len(data) - len(data) % self.BYTES
+            self.far.extend(data[i:i + self.BYTES] for i in range(0, whole, self.BYTES))
+            self._far_part = data[whole:]
+            if len(self.far) > 300:       # 3 s: the mic isn't running; keep only the latest
+                del self.far[:-300]
+
+    def heard(self, pcm: bytes) -> bytes:
+        """The mic's frame with Rocky taken out (the mic's thread). The robot's 30 ms frames come back the same
+        length; any other size comes back in whole 10 ms frames, the rest held for the next."""
+        with self.lock:
+            far, self.far = self.far, []
+        for f in far:
+            self.apm.process_reverse_stream(self._frame(bytearray(f), RATE, 1, AEC_FRAME))
+        data = self._near_part + pcm
+        whole = len(data) - len(data) % self.BYTES
+        out = bytearray()
+        for i in range(0, whole, self.BYTES):
+            frame = self._frame(bytearray(data[i:i + self.BYTES]), RATE, 1, AEC_FRAME)
+            self.apm.set_stream_delay_ms(self.delay_ms)
+            self.apm.process_stream(frame)
+            out += bytes(frame._data)
+        self._near_part = data[whole:]
+        return bytes(out)
+
+
+def echo_canceller(delay_ms: int) -> EchoCanceller | None:
+    try:
+        return EchoCanceller(delay_ms)
+    except ImportError:
+        log("no echo cancelling (pip install livekit): the brain will mute the mic while Rocky talks")
+    except Exception as e:
+        log(f"no echo cancelling ({e}): the brain will mute the mic while Rocky talks")
+    return None
 
 
 # ── The robot ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 class VirtualRobot:
-    def __init__(self, url: str, camera: Camera, mic: int | None = None, speaker: int | None = None) -> None:
+    def __init__(self, url: str, camera: Camera, mic: int | None = None, speaker: int | None = None,
+                 aec: bool = True) -> None:
         self.url = url
+        self.aec = aec
+        self.echo: EchoCanceller | None = None
         self.neck = camera.neck or Neck()
         self.mic_device, self.speaker_device = mic, speaker
         self.camera = camera
@@ -291,6 +373,11 @@ class VirtualRobot:
     async def run(self) -> None:
         self.loop = asyncio.get_running_loop()
         self.speaker = Speaker(lambda: self.loop.call_soon_threadsafe(self._spoken), self.speaker_device)
+        if self.aec:
+            delay = self.speaker.stream.latency * 1000 + 40     # its output, plus the mic's (~40 ms on a Mac)
+            self.echo = self.speaker.echo = echo_canceller(round(delay))
+            if self.echo is not None:
+                log(f"echo cancelling on (starting delay {self.echo.delay_ms} ms): you can talk over him")
         while True:
             self.close_code = None
             try:
@@ -315,7 +402,7 @@ class VirtualRobot:
             self.ws = ws
             await ws.send(json.dumps({"type": "hello", "who": "desk-robot", "fw": "virtual", "token": token,
                                       "boot": "virtual robot", "up_s": int(time.monotonic() - self.started),
-                                      "link_drops": self.links}))
+                                      "link_drops": self.links, "aec": self.echo is not None}))
             self.links += 1
             log(f"connected to the brain at {self.url}")
             tasks = [asyncio.create_task(self._camera_loop(ws)), asyncio.create_task(self._heartbeat(ws))]
@@ -359,6 +446,9 @@ class VirtualRobot:
             self._start_mic() if self.mic_on else self._stop_mic()
         elif kind == "speak_begin":
             self.speaker.begin()
+        elif kind == "speak_stop":
+            self.speaker.stop()
+            self._spoken()
         elif kind == "speak_end":
             self.speaker.end()
             with self.speaker.lock:
@@ -420,7 +510,10 @@ class VirtualRobot:
             return
 
         def heard(data, _frames, _time, _status) -> None:
-            pcm = b"\x01" + bytes(data)
+            pcm = bytes(data)
+            if self.echo is not None:
+                pcm = self.echo.heard(pcm)
+            pcm = b"\x01" + pcm
             self.loop.call_soon_threadsafe(self._send_audio, pcm)
 
         try:
@@ -471,6 +564,7 @@ def main() -> None:
     p.add_argument("--mic", default=os.environ.get("MIC_DEVICE") or "",
                    help="microphone, by part of its name (default: MIC_DEVICE in server/.env, else the system's)")
     p.add_argument("--speaker", default="", help="speaker, by part of its name (default: the system's)")
+    p.add_argument("--no-aec", action="store_true", help="no echo cancelling: the brain mutes the mic while he talks")
     p.add_argument("--list", action="store_true", help="list webcams and audio devices, then quit")
     args = p.parse_args()
     if args.list:
@@ -478,7 +572,8 @@ def main() -> None:
         return
     camera = Camera(args.camera, Neck(), args.window)
     log(camera.describe())
-    robot = VirtualRobot(args.url, camera, audio_device(args.mic, "input"), audio_device(args.speaker, "output"))
+    robot = VirtualRobot(args.url, camera, audio_device(args.mic, "input"), audio_device(args.speaker, "output"),
+                         aec=not args.no_aec)
     try:
         asyncio.run(robot.run())
     except KeyboardInterrupt:

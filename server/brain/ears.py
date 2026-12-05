@@ -113,6 +113,11 @@ class Segmenter:
         """Someone has been speaking for at least CANCEL_MIN_SPEECH."""
         return self.speaking and self.announced
 
+    @property
+    def voiced_seconds(self) -> float:
+        """How much of the turn going on now has been voice (0 when nobody is talking)."""
+        return self.speech_chunks * CHUNK_SECONDS if self.speaking else 0.0
+
     def recent(self, seconds: float) -> tuple[float, float, bool]:
         """Over the last `seconds`: the loudest level, the highest speech score, and whether any of it counted as
         voice (with the softer cutoff that holds once someone has started talking, as the turn itself uses)."""
@@ -331,6 +336,15 @@ class Ears:
     def talking(self) -> bool:
         """Speech has been going on for at least CANCEL_MIN_SPEECH."""
         return self._segmenter.talking
+
+    @property
+    def voiced_seconds(self) -> float:
+        """Voice so far in the turn going on now: talking over Rocky counts once it reaches BARGE_IN_MIN_SPEECH."""
+        return self._segmenter.voiced_seconds
+
+    @property
+    def turn_started_at(self) -> float:
+        return self._segmenter.started_at
 
     def push_audio(self, pcm16: bytes) -> None:
         """Robot mic frame (16 kHz mono s16le) from the WebSocket."""

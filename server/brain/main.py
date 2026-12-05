@@ -52,6 +52,7 @@ from . import watch as watch_mode
 from .body import Body
 from .dance import Dancer, length as dance_length
 from . import search as searching
+from . import lookup
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
 from .eyes import Eyes, rotate_jpeg
@@ -62,6 +63,9 @@ robot_socket: websockets.ServerConnection | None = None
 robot_peer: str | None = None      # the connected robot's address, and when it last sent anything (it sends a
 robot_heard_at = 0.0               # heartbeat every 5 s, and mic audio and camera frames far more often)
 robot_fw = ""                      # its firmware version, from its hello
+robot_aec = False                  # its hello says it cancels its own voice's echo: you can talk over him
+voice_windows: list[list[float]] = []   # [start, end] of his voice while the mic was open (end inf: playing now)
+barged_turns: list[tuple[float, str]] = []   # (when a turn that talked over him began, his whole reply's words)
 _greeting = 0                      # connections still saying hello (each may hold a message for up to 2 s)
 MAX_GREETING = 8
 MIN_TOKEN_LEN = 16
@@ -191,7 +195,7 @@ def robot_health(hello: dict) -> str:
 
 
 async def handle_robot(websocket: websockets.ServerConnection) -> None:
-    global robot_socket, roam_moving_until, robot_peer, robot_heard_at, robot_fw, _greeting
+    global robot_socket, roam_moving_until, robot_peer, robot_heard_at, robot_fw, _greeting, robot_aec
     peer = websocket.remote_address[0] if websocket.remote_address else "?"
     # Anyone on the WiFi can reach this port, so the first message must be a
     # hello carrying the shared token from server/.env. Anything else is
@@ -241,6 +245,7 @@ async def handle_robot(websocket: websockets.ServerConnection) -> None:
     robot_socket = websocket
     robot_peer, robot_heard_at = peer, time.time()
     robot_fw = str(hello.get("fw", ""))
+    robot_aec = hello.get("aec") is True
     print(f"robot connected! (fw {hello.get('fw', '?')}, {peer}{robot_health(hello)})")
     pick_mic_source()
     await update_robot_mic()
@@ -857,6 +862,8 @@ ABILITIES = {
     "pictionary": _sync(pictionary_ability),
     "focus_mode": _sync(focus_ability),
     "watch_for": _sync(watch_ability),
+    "weather": lambda args: (lookup.weather(args), None),
+    "look_up": lambda args: (lookup.look_up(args), None),
     # the computer abilities (computer.py) are plain functions: no event loop, nothing sent to the robot
     **{name: (lambda fn: lambda args: (fn(args), None))(fn) for name, fn in computer.ACTIONS.items()},
 }
@@ -876,6 +883,7 @@ def apply_settings(s: dict) -> None:
     current_settings = s
     r = s["rocky"]
     config.AWAKE_SECONDS = r["awake_seconds"]
+    lookup.place = s["weather"]
     speaker_volume = r["volume"]
     speaker_out = r["speaker_out"]
     config.MIC_SOURCE = {"computer": "mac"}.get(r["mic"], r["mic"])
@@ -1046,6 +1054,24 @@ class SpeechTrack:
                 self.anchor = (self.given, now)
             self.given = given
 
+    def said(self) -> str:
+        """The words that have played so far: whole sentences, then the share of the one playing now, by time."""
+        with self.lock:
+            pos = self._pos(time.time())
+            lines = [list(x) for x in self.lines]
+            made = self.made
+        words: list[str] = []
+        for text, start, end in lines:
+            if pos <= start:
+                break
+            if end is not None and pos >= end:
+                words += text.split()
+                continue
+            w = text.split()
+            words += w[:int(len(w) * (pos - start) / max(1, (end if end is not None else made) - start))]
+            break
+        return " ".join(words)
+
     def level(self, window: float = 0.25) -> float:
         """How loud his voice is right now, 0..1: the last `window` s of what's audible, against the loudness the
         voice is held to (TTS_LEVEL), so a normal word sits mid-strip and pauses drop to nothing."""
@@ -1088,10 +1114,13 @@ class SpokenReply:
         self.spoken: list[str] = []
         self.pcm: list[bytes] = []
         self.track = SpeechTrack()
+        self.cut = False                # the human talked over him and he stopped
+        self.said = ""                  # ...after saying this much
 
     @property
     def text(self) -> str:
-        return " ".join(self.spoken)
+        """What he said: all of it, or as far as he got when talked over."""
+        return self.said if self.cut else " ".join(self.spoken)
 
     def think_and_speak(self, question: str, jpeg: bytes | None, camera_wanted: bool = False, notes: str = "",
                         passive: bool = False) -> None:
@@ -1172,13 +1201,16 @@ class SpokenReply:
         if first is None:
             return True  # nothing to say
         global speech_now
-        if ears is not None:
+        barge = interruptible and can_talk_over()
+        if ears is not None and not barge:
             ears.muted.set()
         speech_now = self.track
         if body is not None:
             body.speaking(current_emotion)   # the reply's emotion is on his face by now
         try:
-            if robot_socket is not None and speaker_out == "robot":
+            if barge:
+                await self._play_robot_or_stop(first)
+            elif robot_socket is not None and speaker_out == "robot":
                 await self._play_robot(first)
             else:
                 await self._play_mac(first)
@@ -1193,6 +1225,37 @@ class SpokenReply:
                 ears.muted.clear()
         self.tl.mark("done")
         return True
+
+    async def _play_robot_or_stop(self, first: bytes) -> None:
+        """Play on the robot with the mic open (it cancels its own echo): if the human talks over him for
+        BARGE_IN_MIN_SPEECH, he stops at once, keeps only what he got out, and their words are his next question."""
+        window = [time.time(), math.inf]
+        voice_windows.append(window)
+        del voice_windows[:-20]
+        playing = asyncio.ensure_future(self._play_robot(first))
+        try:
+            while not playing.done():
+                await asyncio.wait({playing}, timeout=0.05)
+                if not playing.done() and ears is not None and ears.voiced_seconds >= config.BARGE_IN_MIN_SPEECH \
+                        and ears.turn_started_at >= window[0] - 1.0:
+                    await self._stop_for(playing)
+                    return
+            playing.result()
+        finally:
+            window[1] = time.time() + 0.5     # his echo's tail
+
+    async def _stop_for(self, playing: asyncio.Future) -> None:
+        said = self.track.said()
+        barged_turns.append((ears.turn_started_at, " ".join(self.spoken)))
+        self.cut, self.said = True, said
+        brain.cut_off(said)
+        del barged_turns[:-20]
+        playing.cancel()
+        await send_to_robot({"type": "speak_stop"})
+        self.cancel.set()               # no more writing or voicing; the question stays in his memory (cut_off)
+        self.sentences.put(None)
+        self.audio.put(None)
+        print(f"  (you talked over him: he stopped after \"{said}\")")
 
     def _abort(self) -> None:
         self.cancel.set()
@@ -1343,8 +1406,35 @@ def turn_ended() -> None:
 
 
 def speaking_now() -> bool:
-    """His voice is playing (the ears are muted for it)."""
-    return ears is not None and ears.muted.is_set()
+    """His voice is playing (the ears muted for it, or open for talking over him)."""
+    return speech_now is not None or (ears is not None and ears.muted.is_set())
+
+
+def can_talk_over() -> bool:
+    """Whether the mic stays open while he speaks: a robot that cancels its own echo, heard through its mic and
+    speaking through its speaker."""
+    return (config.BARGE_IN and robot_aec and robot_socket is not None and speaker_out == "robot"
+            and ears is not None and ears.source == "robot")
+
+
+def his_own_voice(started_at: float) -> bool:
+    """A turn that began while he was talking with the mic open, without being one that stopped him: what the mic
+    heard was his own voice the echo canceller let through, not someone talking to him."""
+    if any(abs(started_at - b) < 0.01 for b, _ in barged_turns):
+        return False
+    return any(start <= started_at <= end for start, end in voice_windows)
+
+
+def echo_of_him(started_at: float, text: str) -> bool:
+    """A turn that stopped him, whose words are nearly all his own reply's: the echo canceller let his voice through
+    and it stopped him. Not a question."""
+    def words(t: str) -> list[str]:
+        return re.findall(r"[a-z']+", t.lower())
+    for b, reply in barged_turns:
+        if abs(started_at - b) < 0.01:
+            heard, his = words(text), set(words(reply))
+            return len(heard) >= 3 and sum(w in his for w in heard) / len(heard) >= 0.8
+    return False
 
 
 async def gesture_seen(name: str) -> None:
@@ -1806,6 +1896,9 @@ async def voice_loop() -> None:
 async def _handle_heard(item: tuple[str, float, float, float]) -> None:
     global awake_until
     text, started_at, ended_at, heard_at = item
+    if his_own_voice(started_at) or echo_of_him(started_at, text):
+        print(f"(his own voice came through, ignoring: {text})")
+        return
     woke, question = strip_wake_word(text)
     if focus.active:
         # A focus session: he answers nothing (talk to people, or to yourself), only "hey Rocky, stop focus".
@@ -1931,7 +2024,8 @@ async def main() -> None:
     main_loop = loop
     brain = RobotBrain(
         ABILITIES, quick=computer.QUICK,
-        extra_tools=lambda: computer.tools(computer.controller) + (
+        extra_tools=lambda: computer.tools(computer.controller) + [lookup.WEATHER_TOOL] + (
+            [lookup.LOOKUP_TOOL] if lookup.available() else []) + (
             [focus_mode.TOOL, watch_mode.TOOL, searching.TOOL] if decisions.available() else []),   # both need decisions.py: a key for it
         # Pictionary: he never names the drawing up now, and says nothing before checking a guess (he'd guess the
         # result, or the answer)

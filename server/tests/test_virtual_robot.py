@@ -197,6 +197,7 @@ class ProtocolTests(unittest.TestCase):
         class FakeSpeaker(vr.Speaker):
             def __init__(self, on_done, device=None):   # no sound device: play on a timer instead
                 self.on_done, self.lock, self.buf, self.ended, self.volume = on_done, mock.MagicMock(), bytearray(), True, 1.0
+                self.dropping, self.echo = False, None
 
                 async def drain():
                     while True:
@@ -216,7 +217,7 @@ class ProtocolTests(unittest.TestCase):
 
         async with websockets.serve(brain, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            robot = vr.VirtualRobot(f"ws://127.0.0.1:{port}", fake_camera(test_picture(), 270, True))
+            robot = vr.VirtualRobot(f"ws://127.0.0.1:{port}", fake_camera(test_picture(), 270, True), aec=False)
             with mock.patch.dict(os.environ, {"ROBOT_TOKEN": "a-test-token-0123456789"}), \
                     mock.patch.object(vr, "Speaker", FakeSpeaker):
                 task = asyncio.create_task(robot.run())
@@ -227,6 +228,7 @@ class ProtocolTests(unittest.TestCase):
 
         self.assertEqual(got["hello"]["type"], "hello")
         self.assertEqual(got["hello"]["token"], "a-test-token-0123456789")
+        self.assertIs(got["hello"]["aec"], False, "no echo cancelling: the brain mutes the mic while he talks")
         self.assertEqual(got["still_shape"], (768, 1024), "the still at the size asked for, in the sensor's shape")
         self.assertEqual(got["spoken"], 1, "speak_done once, after the reply played out")
         self.assertGreaterEqual(len(played), 3200)
@@ -241,7 +243,7 @@ class ProtocolTests(unittest.TestCase):
 
         async with websockets.serve(brain, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            robot = vr.VirtualRobot(f"ws://127.0.0.1:{port}", fake_camera(test_picture(), 270, True))
+            robot = vr.VirtualRobot(f"ws://127.0.0.1:{port}", fake_camera(test_picture(), 270, True), aec=False)
             with mock.patch.dict(os.environ, {"ROBOT_TOKEN": "a-test-token-0123456789"}), \
                     mock.patch.object(vr, "Speaker", mock.Mock()), mock.patch.object(vr, "log"):
                 with self.assertRaises(SystemExit):

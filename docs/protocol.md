@@ -13,7 +13,10 @@ frames start with one type byte: `0x01` = mic audio, `0x02` = camera JPEG,
 {"type": "hello", "who": "desk-robot", "fw": "0.4.4", "token": "...",   // must be the first message; token = ROBOT_TOKEN
  "boot": "power on", "up_s": 3600, "rssi": -58, "tx_low": true,
  "wifi_drops": 1, "link_drops": 2, "drop_reason": 200, "drop_ago_s": 900, "down_s": 4.2,
- "stall_ms": 0, "face_gap_ms": 0}
+ "stall_ms": 0, "face_gap_ms": 0, "aec": true}
+                                  // aec: it takes its own voice out of its mic (echo cancelling; the virtual robot
+                                  // does). The brain then keeps the mic open while he talks and sends speak_stop when
+                                  // you talk over him. Without it the brain mutes the mic until speak_done.
                                   // 0.4.3+: how the robot has been, for the brain's "robot connected!" log line:
                                   // why it last restarted, seconds up, WiFi signal (dBm) and whether transmit power
                                   // is turned down, WiFi and brain-link drops since boot (the last WiFi drop's
@@ -49,6 +52,8 @@ Binary `0x03` frames: one sharp still (JPEG), the answer to a `snapshot` request
 {"type": "tilt", "deg": 15}
 {"type": "speak_begin", "bytes": 0}      // binary TTS audio frames follow; bytes = total if known, 0 = streaming (robot starts after 200 ms of audio)
 {"type": "speak_end"}             // no more audio; robot replies speak_done when played out
+{"type": "speak_stop"}            // talked over: stop now, drop what's buffered and any audio still arriving
+                                  // until the next speak_begin, and reply speak_done (only sent to an "aec" robot)
 {"type": "volume", "level": 0.4}  // speaker volume 0.0-1.0
 {"type": "mouth", "level": 0.08}  // voice playing on the computer: its loudness (RMS, 0-1) ~25x/s moves the mouth; -1 = done
 {"type": "asleep", "on": true}    // sleep face for ~5 s, then the clock screen; false = wake up (the face). Asleep = no idle glances.

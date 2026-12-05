@@ -177,6 +177,17 @@ TURN_THRESHOLD = 0.5
 # If you start talking again while Rocky is still thinking (before he speaks),
 # speech that lasts this long cancels his reply and he listens to the rest.
 CANCEL_MIN_SPEECH = 0.3
+# Talking over Rocky while he speaks stops him, he listens, and answers what you said. Only with a robot that cancels
+# its own voice's echo (its hello says "aec": true; the virtual robot does), listening through the robot's mic and
+# speaking through its speaker: otherwise the mic is muted while he talks, as before. This much voice (seconds) counts
+# as talking over him: a cough or "mm" doesn't.
+BARGE_IN = True
+BARGE_IN_MIN_SPEECH = 0.5
+# Looking things up on the internet (brain/lookup.py): the model that searches (empty = the brain's own model if it's
+# a Claude one, else claude-haiku-5-5), how many searches one question may use, and how long to wait.
+LOOKUP_MODEL = os.environ.get("LOOKUP_MODEL") or ""
+LOOKUP_MAX_SEARCHES = 3
+LOOKUP_TIMEOUT = 25.0
 DEBUG_SAVE_UTTERANCE = ""  # set to "debug/last_utterance.wav" to keep the last thing heard, for mic tuning
 AWAKE_SECONDS = 60.0     # after "hey Rocky" he stays awake; each thing you say
                          # resets this clock, and when it runs out he dozes off

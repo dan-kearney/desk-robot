@@ -9,3 +9,5 @@ numpy==2.5.2
 opencv-contrib-python==5.0.0.93  # face tracking (YuNet model in models/); the edition mediapipe needs, so only one
                                  # OpenCV gets installed (two editions side by side break each other)
 mediapipe==1.1.0        # what Rocky notices: faces, and hands for a wave (brain/perception.py)
+livekit==1.3.0          # optional: WebRTC echo cancelling for the virtual robot, so you can talk over Rocky
+anthropic==2.17.0        # web search for look_up (brain/lookup.py), Anthropic's own API

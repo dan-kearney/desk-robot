@@ -22,6 +22,7 @@ import json
 import os
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator
 
 import openai
@@ -273,6 +274,10 @@ class RobotBrain:
         self.emotion = "neutral"        # emotion of the reply in progress
         self._inflight: tuple[int, dict] | None = None  # (index, user message) being answered
         self._must_use: str | None = None   # the ability this reply has to start with (forced_ability)
+        self._lock = threading.Lock()   # the reply's ending (brain thread) against cut_off (the event loop)
+        self._cut: str | None = None    # cut off mid-reply: the words he got out (cut_off)
+        self._answer: dict | None = None    # the last reply's message in the history
+        self._cut_note: tuple[str, float] | None = None   # told with the next question: where he was cut off
 
     def reply(
         self,
@@ -296,6 +301,10 @@ class RobotBrain:
         camera's detectors notice; `passive` = the picture came along for context, not because he was asked to look.
         """
         content: list[dict] = [{"type": "text", "text": question}]
+        with self._lock:
+            cut_note, self._cut_note = self._cut_note, None
+        if cut_note is not None and time.time() - cut_note[1] < 60:
+            content.insert(0, {"type": "text", "text": cut_note[0]})
         if notes:
             content.append({"type": "text", "text": notes})
         if jpeg is not None and passive:
@@ -322,7 +331,16 @@ class RobotBrain:
                 yield sentence
         except (Interrupted, GeneratorExit):
             gen.close()
-            self._forget(mark, user_msg)
+            with self._lock:
+                cut, self._cut = self._cut, None
+                if cut is None:
+                    self._forget(mark, user_msg)
+                else:   # talked over: he said part of it, and remembers that part
+                    if mark < len(self.history) and self.history[mark] is user_msg:
+                        del self.history[mark + 1:]
+                        self._answer = {"role": "assistant", "content": f"[{self.emotion}] {cut}"}
+                        self.history.append(self._answer)
+                    self._inflight = None
             raise
         except openai.APIConnectionError:
             error = ("Brain cannot reach internet. Bad bad bad.", "sad")
@@ -341,13 +359,31 @@ class RobotBrain:
             yield error[0]
             return
 
-        if spoken:
-            # Remember what was actually said, so he can't refer back to a
-            # part that got cut.
-            self.history.append({"role": "assistant", "content": f"[{self.emotion}] {' '.join(spoken)}"})
-        self._inflight = None
+        with self._lock:
+            cut, self._cut = self._cut, None
+            if spoken:
+                # Remember what was actually said, so he can't refer back to a
+                # part that got cut.
+                self._answer = {"role": "assistant",
+                                "content": f"[{self.emotion}] {' '.join(spoken) if cut is None else cut}"}
+                self.history.append(self._answer)
+            self._inflight = None
         self._strip_images()
         self._trim_history()
+
+    def cut_off(self, said: str) -> None:
+        """The human talked over him: he got as far as `said` (the words that played). The reply is remembered only
+        that far, and the next question comes with a note saying so, so he reacts to being interrupted."""
+        with self._lock:
+            if self._inflight is not None:
+                self._cut = said          # still being written: reply() keeps this much when it stops
+            elif self._answer is not None and any(m is self._answer for m in self.history):
+                self._answer["content"] = f"[{self.emotion}] {said}"
+            name = config.HUMAN_NAME
+            self._cut_note = (
+                f"({name} talked over you, so you stopped mid-reply after saying only: \"{said or '...'}\". The rest "
+                f"was never heard. React to what {name} says now, like a person who was interrupted: no need to "
+                f"finish your old reply unless they ask you to go on.)", time.time())
 
     def abandon(self) -> None:
         """Forget the question being answered right now (the human kept talking)."""
