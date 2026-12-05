@@ -38,6 +38,7 @@ import json
 import math
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
@@ -50,6 +51,7 @@ from . import focus as focus_mode
 from . import watch as watch_mode
 from .body import Body
 from .dance import Dancer, length as dance_length
+from . import search as searching
 from .thinking import Interrupted, RobotBrain
 from .ears import Ears, normalize, strip_wake_word
 from .eyes import Eyes, rotate_jpeg
@@ -410,6 +412,8 @@ async def look(args: dict) -> tuple:
     pan = max(-config.TRACK_PAN_LIMIT, min(config.TRACK_PAN_LIMIT, pan))
     tilt = max(config.TRACK_TILT_MIN, min(config.TRACK_TILT_MAX, tilt))
 
+    if finder is not None:
+        finder.stop()          # a look of his own ends a search
     if tracker is not None and tracker.enabled:
         await set_tracking(False, announce=False)  # tracking would drag the head back
     await set_head_held(d != "center")
@@ -462,9 +466,12 @@ async def set_head_held(held: bool) -> None:
     head_held = held
 
 
-async def set_tracking(on: bool, announce: bool = True) -> tuple[str, bytes | None]:
+async def set_tracking(on: bool, announce: bool = True, search: bool = False) -> tuple[str, bytes | None]:
+    """Face tracking on or off. search: asked to find you (search.py): with nobody in view, he looks around."""
     if tracker is None:
         return ("no tracker running", None)
+    if finder is not None:
+        finder.stop()      # any move of his own, or tracking off, ends a search
     tracker.enabled = on
     if on and body is not None:
         body.stop()   # the tracker owns the head now
@@ -473,7 +480,61 @@ async def set_tracking(on: bool, announce: bool = True) -> tuple[str, bytes | No
         eyes.tracking_info["tracking"] = False
     if announce:
         print(f"tracking {'on' if on else 'off'}")
+    if on and search and finder is not None:
+        if not finder.sees_face():
+            finder.start(config.HUMAN_NAME)
+            return ("they aren't in view: looking around the room for them now. You'll be told when you find them "
+                    "or if you don't. Your line before it was enough: say nothing more.", None, True)
+        return ("they're in view: following their face now", None)
     return ("now following the human's face" if on else "stopped following", None)
+
+
+async def search_said(outcome: str, thing: str) -> None:
+    """What a search (search.py) found, in his own words, once he isn't busy talking."""
+    while thinking or speaking_now():
+        await asyncio.sleep(0.25)
+    human = config.HUMAN_NAME
+    if outcome == "found" and thing == human:
+        note = (f"(Looking around, not something {human} said: you were looking for {human} and you've just found "
+                "them: they're in front of you now and you're following their face. One short happy line, in "
+                "character. Use no abilities.)")
+    elif outcome == "found":
+        note = (f"(Looking around, not something {human} said: you were looking for {thing} and found it: look at "
+                "the picture from your camera, where your head points now. Tell them you found it and where it is "
+                "in what you see, in one or two short lines, in character. Use no abilities.)")
+    elif thing == human:
+        note = (f"(Looking around, not something {human} said: you looked all around the room for {human} and "
+                "couldn't see them anywhere, so your head is back in the middle, still watching for them. Say so in "
+                "one short line, in character. Use no abilities.)")
+    else:
+        note = (f"(Looking around, not something {human} said: you looked all around the room for {thing} and "
+                "couldn't see it anywhere, so your head is back in the middle. Say so in one short line, in "
+                "character. Use no abilities.)")
+    await converse(note, interruptible=False)
+
+
+async def look_for_ability(args: dict) -> tuple:
+    """The `look_for` ability (search.py): your face with the face detector, anything else by asking about the
+    picture at each stop. Done: his line before it was the reply; what he found comes later as a note."""
+    thing = " ".join(str(args.get("thing") or "").split())[:100]
+    question = " ".join(str(args.get("question") or "").split())[:400]
+    person = args.get("person")
+    person = person.strip().lower() == "true" if isinstance(person, str) else bool(person)
+    if eyes.latest() is None:
+        return ("Your camera has no picture right now, so you can't look for anything.", None)
+    if person:
+        return await set_tracking(True, announce=False, search=True)
+    if not thing or not question:
+        return ("Say what to look for: thing and question.", None)
+    if not decisions.available():
+        return ("You can't look for things: no key for checking pictures (OPENAI_API_KEY or LLM_API_KEY).", None)
+    if watcher.active:
+        return (f"You're watching for {watcher.event} right now; stop that first to look around.", None)
+    if tracker is not None and tracker.enabled:
+        await set_tracking(False, announce=False)   # following a face would turn him away from the search
+    finder.start(thing, question)
+    return (f"Looking around for {thing} now. You'll be told when you find it or if you don't. Your line before it "
+            "was enough: say nothing more.", None, True)
 
 
 async def fall_asleep() -> None:
@@ -481,6 +542,8 @@ async def fall_asleep() -> None:
     `asleep` and its servos go quiet once they settle there), then eyes shut and the clock screen."""
     if dancer is not None:
         dancer.stop()
+    if finder is not None:
+        finder.stop()
     await stop_pictionary()
     if watcher.active or watcher.reminding:
         watcher.stop()   # "Rocky, sleep" (he doesn't doze off while watching)
@@ -510,6 +573,8 @@ def _sync(coro_fn):
 
 
 dancer: Dancer | None = None  # created in main()
+finder: searching.Search | None = None   # created in main(): look_for, "look for me"
+_SEARCH_PHRASES = re.compile(r"\b(?:" + "|".join(re.escape(p) for p in config.SEARCH_PHRASES) + r")\b")
 
 
 def start_dance(name: str | None = None) -> str | None:
@@ -786,6 +851,7 @@ main_loop: asyncio.AbstractEventLoop | None = None
 ABILITIES = {
     "look": _sync(look),
     "track_face": _sync(lambda args: set_tracking(bool(args.get("on", True)))),
+    "look_for": _sync(look_for_ability),
     "dance": _sync(lambda args: dance()),
     "draw": _sync(draw_ability),
     "pictionary": _sync(pictionary_ability),
@@ -1772,6 +1838,15 @@ async def _handle_heard(item: tuple[str, float, float, float]) -> None:
         await converse(f"({config.HUMAN_NAME} asked you to stop watching for {event}, so you have stopped. Say so in "
                        "one short line, in character. Use no abilities.)", interruptible=False)
         return
+    if _SEARCH_PHRASES.search(norm) and not any(p in norm for p in config.TRACK_OFF_PHRASES):
+        # "look for me", "find me": follow my face, and look around for it if it isn't in view
+        if woke:
+            await wake_up()
+        await set_tracking(True, search=True)
+        print(f"{config.ROBOT_NAME} [happy]: {lines['track_on']}")
+        await send_to_robot({"type": "emotion", "name": "happy"})
+        await say(lines["track_on"])
+        return
     if any(p in norm for p in config.TRACK_ON_PHRASES) and not any(p in norm for p in config.TRACK_OFF_PHRASES):
         if woke:
             await wake_up()
@@ -1850,14 +1925,14 @@ async def main() -> None:
           f"dashboard on :8766 adds settings and a Start button)")
     if not os.environ.get("ROBOT_TOKEN"):
         print("WARNING: ROBOT_TOKEN is not set in server/.env — the robot will be refused")
-    global tracker, brain, main_loop, perception, body, dancer
+    global tracker, brain, main_loop, perception, body, dancer, finder
     apply_settings(settings.load())
     loop = asyncio.get_running_loop()
     main_loop = loop
     brain = RobotBrain(
         ABILITIES, quick=computer.QUICK,
         extra_tools=lambda: computer.tools(computer.controller) + (
-            [focus_mode.TOOL, watch_mode.TOOL] if decisions.available() else []),   # both need decisions.py: a key for it
+            [focus_mode.TOOL, watch_mode.TOOL, searching.TOOL] if decisions.available() else []),   # both need decisions.py: a key for it
         # Pictionary: he never names the drawing up now, and says nothing before checking a guess (he'd guess the
         # result, or the answer)
         unsayable=lambda sentence: game.playing and pictionary.names(game.secret, sentence),
@@ -1865,6 +1940,10 @@ async def main() -> None:
     tracker = Tracker(eyes, lambda p, t, on: loop.call_soon_threadsafe(head_moves.put_nowait, (p, t, on)))
     body = Body(send_to_robot, tracker)
     dancer = Dancer(send_to_robot, tracker)
+    finder = searching.Search(send_to_robot, tracker, picture=lambda: best_picture(since=time.time()),
+                              decide=lambda question, jpeg: decisions.probability(
+                                  decisions.ask([decisions.predicate("seen", question)], jpeg), "seen"))
+    finder.react = search_said
     dancer.ready = lambda: not thinking and not speaking_now()
     dancer.before = _before_dancing
     body.allowed = lambda: (robot_socket is not None and time.time() < awake_until and not tracker.enabled

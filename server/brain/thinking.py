@@ -66,6 +66,19 @@ def head_command(question: str) -> bool:
     return bool(_HEAD_MOVE.search(question))
 
 
+# "Look for the cat", "look around for my keys": the first step is `look_for` (search.py), for the same reason.
+_LOOK_FOR = re.compile(r"\blook(?:\s+around)?\s+for\b", re.IGNORECASE)
+
+
+def forced_ability(question: str) -> str | None:
+    """The ability this question's reply has to start with, if any."""
+    if _LOOK_FOR.search(question):
+        return "look_for"
+    if head_command(question):
+        return "look"
+    return None
+
+
 def _thinking_aloud(sentence: str) -> bool:
     if _REASONING.search(sentence):
         print(f"  (not said, thinking out loud: {sentence[:120]})")
@@ -202,7 +215,8 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "track_face",
-            "description": "Start or stop following the human's face with your head.",
+            "description": ("Start or stop following the human's face with your head. To find them when they "
+                            "aren't in view, or anything else, use look_for."),
             "parameters": {
                 "type": "object",
                 "properties": {"on": {"type": "boolean"}},
@@ -258,7 +272,7 @@ class RobotBrain:
         self.wordless = wordless or set
         self.emotion = "neutral"        # emotion of the reply in progress
         self._inflight: tuple[int, dict] | None = None  # (index, user message) being answered
-        self._must_look = False         # this question is a plain head command: the first step is `look`
+        self._must_use: str | None = None   # the ability this reply has to start with (forced_ability)
 
     def reply(
         self,
@@ -296,7 +310,7 @@ class RobotBrain:
         self.history.append(user_msg)
         mark = len(self.history) - 1
         self._inflight = (mark, user_msg)
-        self._must_look = head_command(question) and "look" in self.actions
+        self._must_use = forced_ability(question)
         self.emotion = "neutral"
         spoken: list[str] = []
         error: tuple[str, str] | None = None
@@ -356,18 +370,21 @@ class RobotBrain:
         for _ in range(5):
             if cancelled.is_set():
                 raise Interrupted()
+            tools = [*TOOLS, *self.extra_tools()] if self.actions else []
+            must = self._must_use if self._must_use in self.actions and \
+                any(t["function"]["name"] == self._must_use for t in tools) else None
             stream = self.client.chat.completions.create(
                 model=config.MODEL,
                 max_tokens=500,  # backstop; the sentence limit does the real work (abilities' arguments need room)
                 messages=[{"role": "system", "content": personality.SYSTEM_PROMPT}, *self.history],
-                tools=[*TOOLS, *self.extra_tools()] if self.actions else openai.NOT_GIVEN,
-                # A plain head command: the first step is `look`, whatever the model would rather do; after it he
-                # says what he did as usual.
-                tool_choice={"type": "function", "function": {"name": "look"}} if self._must_look else openai.NOT_GIVEN,
+                tools=tools or openai.NOT_GIVEN,
+                # A plain head command ("look left") or "look for ...": the first step is that ability, whatever the
+                # model would rather do; after it he talks as usual.
+                tool_choice={"type": "function", "function": {"name": must}} if must else openai.NOT_GIVEN,
                 stream=True,
                 extra_body=self._extra,
             )
-            self._must_look = False
+            self._must_use = None
             buf = ""                 # text not yet released as a sentence
             quiet = self.wordless()
             held: list[str] | None = [] if quiet else None   # sentences waiting to see if a wordless call follows

@@ -334,6 +334,19 @@ TRACK_TILT_SIGN = 1        # flip to -1 if it nods the wrong way
 TRACK_PAN_LIMIT = 95.0     # must match PAN_MIN/MAX_DEG in firmware config.h
 TRACK_TILT_MIN = -85.0     # must match TILT_MIN/MAX_DEG in firmware config.h
 TRACK_TILT_MAX = 85.0
+# Looking for something (brain/search.py, the look_for ability: "look for the cat", "find my keys", "look for me"):
+# he checks where he points, then turns the head to each of these pans (the side he's turned to first) at
+# SEARCH_TILT. At each stop: you, with the face detector, for SEARCH_DWELL_S once there; anything else, one picture
+# SEARCH_SETTLE_S after arriving, asked of decisions.py (a yes at SEARCH_YES_PROB or more). Not found: back to the
+# middle.
+SEARCH_PANS = [-45.0, -90.0, 45.0, 90.0]
+SEARCH_TILT = 10.0
+SEARCH_DWELL_S = 0.8
+SEARCH_SETTLE_S = 0.3
+SEARCH_YES_PROB = 0.7
+# Phrases that ask him to find you, as whole words ("look for me", not "look for messages").
+SEARCH_PHRASES = ["look for me", "come find me", "can you find me", "try to find me", "find where i am",
+                  "where am i rocky", "where am i"]
 TRACK_LOST_SECONDS = 4.0   # no face this long → he stops following and the head stays where it is
 # Face tracking's own tilt range, inside the head's +-85: plenty to follow a face without nodding right down.
 TRACK_FOLLOW_TILT = (-30.0, 60.0)
