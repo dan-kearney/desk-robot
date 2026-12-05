@@ -382,8 +382,10 @@ class RobotBrain:
             name = config.HUMAN_NAME
             self._cut_note = (
                 f"({name} talked over you, so you stopped mid-reply after saying only: \"{said or '...'}\". The rest "
-                f"was never heard. React to what {name} says now, like a person who was interrupted: no need to "
-                f"finish your old reply unless they ask you to go on.)", time.time())
+                f"was never heard. Answer what {name} says now, the way a person does when cut off: don't mention "
+                f"being interrupted, don't apologise, don't finish the old reply unless asked to go on. If it was "
+                f"\"stop\", \"wait\", \"quiet\" or similar, say only one or two words, like \"Okay.\")",
+                time.time())
 
     def abandon(self) -> None:
         """Forget the question being answered right now (the human kept talking)."""
